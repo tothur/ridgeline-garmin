@@ -1,0 +1,4 @@
+# Your Garmin Connect Personal API key
+GARMIN_API_KEY=
+# At least 20 random characters. Needed only while adding a device; delete it afterwards.
+SETUP_CODE=

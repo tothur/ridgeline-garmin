@@ -1,0 +1,8 @@
+{
+  "name": "ridgeline-garmin",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "observability": { "enabled": false },
+  "vars": { "ALLOWED_ORIGIN": "https://tothur.github.io", "RP_ID": "tothur.github.io" },
+  "kv_namespaces": [{ "binding": "STORE","id": "a1d20ba539f54ee5acf0e8b39cfffd2b" }]
+}

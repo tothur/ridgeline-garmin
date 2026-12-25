@@ -1,0 +1,11 @@
+{
+  "name": "ridgeline-garmin",
+  "private": true,
+  "type": "module",
+  "scripts": { "deploy": "wrangler deploy" },
+  "devDependencies": { "wrangler": "^4" },
+  "cloudflare": { "bindings": {
+    "GARMIN_API_KEY": { "description": "Create one in [Garmin Connect](https://connect.garmin.com/app/settings/personalApiToken)" },
+    "SETUP_CODE": { "description": "At least 20 random characters, used once to add your iPhone" }
+  } }
+}

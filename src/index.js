@@ -1,0 +1,103 @@
+// Ridgeline's private Garmin relay (Cloudflare Worker, one user).
+// The Garmin key stays here. The page signs in with a passkey and gets a 20 minute session.
+// Only two things can be read: the list of rides and snow days, and one activity file. Sleep, weight, food and health data have no route.
+const GARMIN = 'https://personal.connectapi.garmin.com';
+const KEEP = /cycl|bik|ski|snow|board/i, SKIP = /indoor|virtual|skate|wake|paddle/i;
+const te = new TextEncoder(), td = new TextDecoder();
+const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const un64 = s => Uint8Array.from(atob(String(s).replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+const sha = b => crypto.subtle.digest('SHA-256', b);
+class Stop extends Error { constructor(status, message) { super(message); this.status = status; } }
+
+async function same(a, b) { // compares fixed-length digests, so timing says nothing about the input
+  const [x, y] = (await Promise.all([sha(te.encode(a)), sha(te.encode(b))])).map(d => new Uint8Array(d));
+  let d = 0; for (let i = 0; i < 32; i++) d |= x[i] ^ y[i]; return d === 0;
+}
+// Signed, self-expiring strings. Replacing the Garmin key also ends every session.
+async function mac(env, text) { const k = await crypto.subtle.importKey('raw', te.encode('ridgeline-relay|' + env.GARMIN_API_KEY), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']); return b64(await crypto.subtle.sign('HMAC', k, te.encode(text))); }
+async function issue(env, use, seconds) { const t = `${use}.${Math.floor(Date.now() / 1000) + seconds}.${b64(crypto.getRandomValues(new Uint8Array(18)))}`; return `${t}.${await mac(env, t)}`; }
+async function valid(env, use, token) { const p = String(token || '').split('.'); return p.length === 4 && p[0] === use && +p[1] > Date.now() / 1000 && await same(p[3], await mac(env, p.slice(0, 3).join('.'))); }
+
+async function clientData(env, body, type) {
+  const raw = un64(body.clientDataJSON), c = JSON.parse(td.decode(raw)), challenge = td.decode(un64(c.challenge));
+  if (c.type !== type || c.origin !== env.ALLOWED_ORIGIN || c.crossOrigin === true || !await valid(env, 'c', challenge)) throw new Stop(401, 'That sign-in request has expired. Please try again.');
+  const once = 'used:' + challenge.split('.')[2]; if (await env.STORE.get(once)) throw new Stop(401, 'That sign-in was already used.'); await env.STORE.put(once, '1', { expirationTtl: 300 });
+  return raw;
+}
+async function authData(env, bytes) { // relying party, user present, user verified (Face ID, Touch ID or passcode)
+  const id = new Uint8Array(await sha(te.encode(env.RP_ID))); for (let i = 0; i < 32; i++) if (bytes[i] !== id[i]) throw new Stop(401, 'Wrong site for this passkey.');
+  if ((bytes[32] & 5) !== 5) throw new Stop(401, 'Face ID or a passcode is required.');
+}
+function rawSig(der) { // ECDSA signature from ASN.1 to the 64 bytes WebCrypto expects
+  let i = der[1] & 128 ? 3 : 2; const out = new Uint8Array(64);
+  for (const at of [0, 32]) { if (der[i++] !== 2) throw new Stop(401, 'Bad signature.'); let n = der[i++], v = der.slice(i, i + n); i += n; while (v.length > 32) v = v.slice(1); out.set(v, at + 32 - v.length); }
+  return out;
+}
+const importKey = spki => crypto.subtle.importKey('spki', un64(spki), { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+
+async function register(env, body) {
+  if (!env.SETUP_CODE || env.SETUP_CODE.length < 20) throw new Stop(403, 'Adding devices is switched off. Set a SETUP_CODE of at least 20 characters on the relay first.');
+  if (!await same(String(body.setupCode || ''), env.SETUP_CODE)) { await new Promise(r => setTimeout(r, 1500)); throw new Stop(401, 'The setup code is not right.'); }
+  await clientData(env, body, 'webauthn.create'); await authData(env, un64(body.authenticatorData)); await importKey(body.publicKey);
+  if (!/^[\w-]{10,400}$/.test(body.id)) throw new Stop(400, 'Bad passkey.');
+  if ((await env.STORE.list({ prefix: 'passkey:' })).keys.length >= 5) throw new Stop(403, 'Five passkeys are already registered.');
+  await env.STORE.put('passkey:' + body.id, JSON.stringify({ publicKey: body.publicKey, added: new Date().toISOString() }));
+}
+async function login(env, body) {
+  const saved = /^[\w-]{10,400}$/.test(body.id) && await env.STORE.get('passkey:' + body.id, 'json'); if (!saved) throw new Stop(401, 'This passkey is not registered with the relay.');
+  const cd = await clientData(env, body, 'webauthn.get'), ad = un64(body.authenticatorData); await authData(env, ad);
+  const signed = new Uint8Array(ad.length + 32); signed.set(ad); signed.set(new Uint8Array(await sha(cd)), ad.length);
+  if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, await importKey(saved.publicKey), rawSig(un64(body.signature)), signed)) throw new Stop(401, 'The passkey signature did not match.');
+}
+
+let held = null; // Garmin access token, kept in memory and in KV until an hour before it ends
+async function garminToken(env, fresh) {
+  const tag = b64(await sha(te.encode(env.GARMIN_API_KEY))).slice(0, 16), ok = t => t && t.tag === tag && t.exp - 3600 > Date.now() / 1000;
+  if (!fresh) { if (ok(held)) return held.t; const k = await env.STORE.get('garmin', 'json'); if (ok(k)) return (held = k).t; }
+  const r = await fetch((env.GARMIN_BASE || GARMIN) + '/personalapitoken-service/personal-api/personal-api-key/token', { method: 'POST', headers: { Authorization: 'ApiKey ' + env.GARMIN_API_KEY, Accept: '*/*' } });
+  if (!r.ok) throw new Stop(502, r.status === 401 || r.status === 403 ? 'Garmin refused the key. It may have expired: create a new one and update the relay.' : `Garmin sign-in failed (${r.status}).`);
+  const t = (await r.text()).trim(), exp = JSON.parse(td.decode(un64(t.split('.')[1]))).exp; held = { t, exp, tag };
+  await env.STORE.put('garmin', JSON.stringify(held), { expirationTtl: Math.max(60, Math.floor(exp - Date.now() / 1000)) }); return t;
+}
+async function garmin(env, path, accept) {
+  for (const fresh of [false, true]) {
+    const r = await fetch((env.GARMIN_BASE || GARMIN) + path, { headers: { Authorization: 'Bearer ' + await garminToken(env, fresh), Accept: accept }, redirect: 'manual' });
+    if (r.status === 401 && !fresh) continue;
+    if (r.status === 429) throw new Stop(429, 'Garmin asks for a pause. Try again in a few minutes.');
+    if (!r.ok) throw new Stop(502, `Garmin answered with an error (${r.status}).`); return r;
+  }
+}
+
+async function route(req, env, url) {
+  const post = req.method === 'POST', path = url.pathname;
+  if (post && Number(req.headers.get('content-length') || 0) > 20000) throw new Stop(413, 'Too large.');
+  if (post && path === '/challenge') return { challenge: await issue(env, 'c', 180) };
+  if (post && path === '/register') { await register(env, await req.json()); return { ok: true, session: await issue(env, 's', 1200) }; }
+  if (post && path === '/login') { await login(env, await req.json()); return { ok: true, session: await issue(env, 's', 1200) }; }
+  if (req.method !== 'GET') throw new Stop(404, 'Not found.');
+  if (!await valid(env, 's', (req.headers.get('authorization') || '').replace(/^Bearer /, ''))) throw new Stop(401, 'Please unlock again.');
+  if (path === '/activities') {
+    const start = Math.min(100000, Math.max(0, parseInt(url.searchParams.get('start')) || 0)), size = 50;
+    const j = await (await garmin(env, `/activitylist-service/activities/search/activities?start=${start}&limit=${size}`, 'application/json')).json(), all = Array.isArray(j) ? j : j.activityList || [];
+    const type = a => typeof a.activityType === 'string' ? a.activityType : a.activityType?.typeKey || '';
+    return { next: all.length === size ? start + size : null, activities: all.filter(a => KEEP.test(type(a)) && !SKIP.test(type(a))).map(a => ({ id: String(a.activityId), name: a.activityName || 'Ride', type: type(a), start: a.startTimeGMT || a.startTimeLocal || '', km: a.distance > 0 ? Math.round(a.distance / 100) / 10 : null })) };
+  }
+  const file = /^\/activities\/(\d{1,20})\/file$/.exec(path);
+  if (file) return new Response((await garmin(env, '/download-service/files/activity/' + file[1], 'application/zip, application/octet-stream')).body, { headers: { 'Content-Type': 'application/zip' } });
+  throw new Stop(404, 'Not found.');
+}
+
+export default {
+  async fetch(req, env) {
+    const cors = { 'Access-Control-Allow-Origin': env.ALLOWED_ORIGIN, 'Access-Control-Allow-Headers': 'authorization, content-type', 'Access-Control-Allow-Methods': 'GET, POST', 'Access-Control-Max-Age': '600', Vary: 'Origin', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' };
+    let res;
+    try {
+      if (!env.GARMIN_API_KEY || !env.STORE) throw new Stop(503, 'The relay is not set up yet.');
+      if (req.headers.get('origin') !== env.ALLOWED_ORIGIN) throw new Stop(403, 'This relay only answers Ridgeline.');
+      if (req.method === 'OPTIONS') res = new Response(null, { status: 204 });
+      else { const out = await route(req, env, new URL(req.url)); res = out instanceof Response ? out : Response.json(out); }
+    } catch (e) { res = Response.json({ error: e instanceof Stop ? e.message : 'Something went wrong on the relay.' }, { status: e.status || 500 }); }
+    for (const [k, v] of Object.entries(cors)) res.headers.set(k, v);
+    return res;
+  }
+};
