@@ -64,7 +64,7 @@ async function garmin(env, path, accept) {
     const r = await fetch((env.GARMIN_BASE || GARMIN) + path, { headers: { Authorization: 'Bearer ' + await garminToken(env, fresh), Accept: accept }, redirect: 'manual' });
     if (r.status === 401 && !fresh) continue;
     if (r.status === 429) throw new Stop(429, 'Garmin asks for a pause. Try again in a few minutes.');
-    if (!r.ok) throw new Stop(502, `Garmin answered with an error (${r.status}).`); return r;
+    if (!r.ok) throw new Stop(502, `Garmin answered with an error (${r.status}) for ${accept.includes('zip') ? 'this ride file' : 'the ride list'}.`); return r;
   }
 }
 
@@ -83,7 +83,7 @@ async function route(req, env, url) {
     return { next: all.length === size ? start + size : null, activities: all.filter(a => KEEP.test(type(a)) && !SKIP.test(type(a))).map(a => ({ id: String(a.activityId), name: a.activityName || 'Ride', type: type(a), start: a.startTimeGMT || a.startTimeLocal || '', km: a.distance > 0 ? Math.round(a.distance / 100) / 10 : null })) };
   }
   const file = /^\/activities\/(\d{1,20})\/file$/.exec(path);
-  if (file) return new Response((await garmin(env, '/download-service/files/activity/' + file[1], 'application/zip, application/octet-stream')).body, { headers: { 'Content-Type': 'application/zip' } });
+  if (file) return new Response((await garmin(env, '/download-service/files/activity/' + file[1], 'application/zip, application/x-zip-compressed, application/octet-stream')).body, { headers: { 'Content-Type': 'application/zip' } });
   throw new Stop(404, 'Not found.');
 }
 
