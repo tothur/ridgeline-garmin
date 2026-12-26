@@ -1,5 +1,5 @@
 // Ridgeline's private Garmin relay (Cloudflare Worker, one user).
-// The Garmin key stays here. The page signs in with a passkey and gets a 20 minute session.
+// The Garmin key stays here. The page signs in with a passkey and gets a 20 minute session. With automatic import on, the device signs in with a key of its own.
 // Only two things can be read: the list of rides and snow days, and one activity file. Sleep, weight, food and health data have no route.
 const GARMIN = 'https://personal.connectapi.garmin.com';
 const KEEP = /cycl|bik|ski|snow|board/i, SKIP = /indoor|virtual|skate|wake|paddle/i;
@@ -50,6 +50,26 @@ async function login(env, body) {
   if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, await importKey(saved.publicKey), rawSig(un64(body.signature)), signed)) throw new Stop(401, 'The passkey signature did not match.');
 }
 
+// Automatic import. A device that has just shown a passkey may leave the public half of its own key here. The private half cannot
+// leave that device. It opens sessions without Face ID, for reading rides only: such a session cannot add devices.
+const DEVICE_DAYS = 180, deviceId = async spki => b64(await sha(un64(spki))).slice(0, 32);
+async function addDevice(env, body) {
+  const spki = String(body.publicKey || ''); if (!/^[\w-]{100,200}$/.test(spki)) throw new Stop(400, 'Bad device key.'); await importKey(spki);
+  if ((await env.STORE.list({ prefix: 'device:' })).keys.length >= 5) throw new Stop(403, 'Automatic import is already on for five devices.');
+  const id = await deviceId(spki); await env.STORE.put('device:' + id, JSON.stringify({ publicKey: spki, seen: Date.now() }), { expirationTtl: DEVICE_DAYS * 86400 }); return id;
+}
+async function deviceLogin(env, body) {
+  const id = String(body.id || ''), saved = /^[\w-]{32}$/.test(id) && await env.STORE.get('device:' + id, 'json'); if (!saved) throw new Stop(401, 'Automatic import is no longer allowed for this device.');
+  const c = String(body.challenge || ''); if (!await valid(env, 'c', c)) throw new Stop(401, 'That sign-in request has expired. Please try again.');
+  const once = 'used:' + c.split('.')[2]; if (await env.STORE.get(once)) throw new Stop(401, 'That sign-in was already used.');
+  const what = body.remove === true ? 'remove' : 'login';
+  if (!await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, await importKey(saved.publicKey), un64(body.signature), te.encode(`ridgeline-device|${env.ALLOWED_ORIGIN}|${what}|${c}`))) throw new Stop(401, 'The device signature did not match.');
+  await env.STORE.put(once, '1', { expirationTtl: 300 });
+  if (what === 'remove') { await env.STORE.delete('device:' + id); return null; }
+  if (Date.now() - saved.seen > 7 * 864e5) await env.STORE.put('device:' + id, JSON.stringify({ ...saved, seen: Date.now() }), { expirationTtl: DEVICE_DAYS * 86400 });
+  return issue(env, 'd', 1200);
+}
+
 let held = null; // Garmin access token, kept in memory and in KV until an hour before it ends
 async function garminToken(env, fresh) {
   const tag = b64(await sha(te.encode(env.GARMIN_API_KEY))).slice(0, 16), ok = t => t && t.tag === tag && t.exp - 3600 > Date.now() / 1000;
@@ -74,8 +94,11 @@ async function route(req, env, url) {
   if (post && path === '/challenge') return { challenge: await issue(env, 'c', 180) };
   if (post && path === '/register') { await register(env, await req.json()); return { ok: true, session: await issue(env, 's', 1200) }; }
   if (post && path === '/login') { await login(env, await req.json()); return { ok: true, session: await issue(env, 's', 1200) }; }
+  const token = (req.headers.get('authorization') || '').replace(/^Bearer /, '');
+  if (post && path === '/device') { if (!await valid(env, 's', token)) throw new Stop(401, 'Please unlock again.'); return { ok: true, id: await addDevice(env, await req.json()) }; }
+  if (post && path === '/device/login') return { ok: true, session: await deviceLogin(env, await req.json()) };
   if (req.method !== 'GET') throw new Stop(404, 'Not found.');
-  if (!await valid(env, 's', (req.headers.get('authorization') || '').replace(/^Bearer /, ''))) throw new Stop(401, 'Please unlock again.');
+  if (!await valid(env, 's', token) && !await valid(env, 'd', token)) throw new Stop(401, 'Please unlock again.');
   if (path === '/activities') {
     const start = Math.min(100000, Math.max(0, parseInt(url.searchParams.get('start')) || 0)), size = 50;
     const j = await (await garmin(env, `/activitylist-service/activities/search/activities?start=${start}&limit=${size}`, 'application/json')).json(), all = Array.isArray(j) ? j : j.activityList || [];
