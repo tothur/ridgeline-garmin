@@ -2,7 +2,7 @@
 
 A small private go-between for one person. Garmin's personal API cannot be called from a web page, and a key in a web page would not be safe anyway. This Cloudflare Worker holds the key; Ridgeline signs in to it with a passkey (Face ID).
 
-**It can read:** your list of rides, hikes and snow days, and the file of one activity.
+**It can read:** your list of rides, runs, hikes and snow days, and the file of one activity.
 **It has no route for:** sleep, weight, food, heart-rate history or anything else the key could open. It cannot change anything on Garmin.
 
 ## Set up

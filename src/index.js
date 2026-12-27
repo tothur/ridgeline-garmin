@@ -2,7 +2,7 @@
 // The Garmin key stays here. The page signs in with a passkey and gets a 20 minute session. With automatic import on, the device signs in with a key of its own.
 // Only two things can be read: the list of rides, hikes and snow days, and one activity file. Sleep, weight, food and health data have no route.
 const GARMIN = 'https://personal.connectapi.garmin.com';
-const KEEP = /cycl|bik|ski|snow|board|hik|mountaineer/i, SKIP = /indoor|virtual|skate|wake|paddle/i;
+const KEEP = /cycl|bik|ski|snow|board|hik|mountaineer|run|skat|motor|motoc|scoot|^other$/i, SKIP = /indoor|virtual|treadmill|ice_?skat|snowmobil|wake|paddle/i;
 const te = new TextEncoder(), td = new TextDecoder();
 const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const un64 = s => Uint8Array.from(atob(String(s).replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
@@ -103,7 +103,7 @@ async function route(req, env, url) {
     const start = Math.min(100000, Math.max(0, parseInt(url.searchParams.get('start')) || 0)), size = 50;
     const j = await (await garmin(env, `/activitylist-service/activities/search/activities?start=${start}&limit=${size}`, 'application/json')).json(), all = Array.isArray(j) ? j : j.activityList || [];
     const type = a => typeof a.activityType === 'string' ? a.activityType : a.activityType?.typeKey || '';
-    return { next: all.length === size ? start + size : null, activities: all.filter(a => KEEP.test(type(a)) && !SKIP.test(type(a))).map(a => ({ id: String(a.activityId), name: a.activityName || 'Ride', type: type(a), start: a.startTimeGMT || a.startTimeLocal || '', km: a.distance > 0 ? Math.round(a.distance / 100) / 10 : null })) };
+    return { next: all.length === size ? start + size : null, activities: all.filter(a => KEEP.test(type(a)) && !SKIP.test(type(a)) && (type(a) !== 'other' || a.distance > 500 && a.hasPolyline !== false)).map(a => ({ id: String(a.activityId), name: a.activityName || 'Ride', type: type(a), start: a.startTimeGMT || a.startTimeLocal || '', km: a.distance > 0 ? Math.round(a.distance / 100) / 10 : null })) };
   }
   const file = /^\/activities\/(\d{1,20})\/file$/.exec(path);
   if (file) return new Response((await garmin(env, '/download-service/files/activity/' + file[1], 'application/zip, application/x-zip-compressed, application/octet-stream')).body, { headers: { 'Content-Type': 'application/zip' } });
