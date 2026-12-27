@@ -1,8 +1,8 @@
 // Ridgeline's private Garmin relay (Cloudflare Worker, one user).
 // The Garmin key stays here. The page signs in with a passkey and gets a 20 minute session. With automatic import on, the device signs in with a key of its own.
-// Only two things can be read: the list of rides and snow days, and one activity file. Sleep, weight, food and health data have no route.
+// Only two things can be read: the list of rides, hikes and snow days, and one activity file. Sleep, weight, food and health data have no route.
 const GARMIN = 'https://personal.connectapi.garmin.com';
-const KEEP = /cycl|bik|ski|snow|board/i, SKIP = /indoor|virtual|skate|wake|paddle/i;
+const KEEP = /cycl|bik|ski|snow|board|hik|mountaineer/i, SKIP = /indoor|virtual|skate|wake|paddle/i;
 const te = new TextEncoder(), td = new TextDecoder();
 const b64 = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const un64 = s => Uint8Array.from(atob(String(s).replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
