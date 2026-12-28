@@ -1,6 +1,7 @@
 // Ridgeline's private Garmin relay (Cloudflare Worker, one user).
 // The Garmin key stays here. The page signs in with a passkey and gets a 20 minute session. With automatic import on, the device signs in with a key of its own.
-// Only two things can be read: the list of rides, hikes and snow days, and one activity file. Sleep, weight, food and health data have no route.
+// From Garmin only two things can be read: the list of rides, hikes and snow days, and one activity file. Sleep, weight, food and health data have no route.
+// With sync on, the devices also leave encrypted copies of their rides and photos here. The key to those copies never comes to this relay.
 const GARMIN = 'https://personal.connectapi.garmin.com';
 const KEEP = /cycl|bik|ski|snow|board|hik|mountaineer|run|skat|motor|motoc|scoot|^other$/i, SKIP = /indoor|virtual|treadmill|ice_?skat|snowmobil|wake|paddle/i;
 const te = new TextEncoder(), td = new TextDecoder();
@@ -51,11 +52,11 @@ async function login(env, body) {
 }
 
 // Automatic import. A device that has just shown a passkey may leave the public half of its own key here. The private half cannot
-// leave that device. It opens sessions without Face ID, for reading rides only: such a session cannot add devices.
+// leave that device. It opens sessions without Face ID, for reading rides and for sync: such a session cannot add devices or delete the whole store.
 const DEVICE_DAYS = 180, deviceId = async spki => b64(await sha(un64(spki))).slice(0, 32);
 async function addDevice(env, body) {
   const spki = String(body.publicKey || ''); if (!/^[\w-]{100,200}$/.test(spki)) throw new Stop(400, 'Bad device key.'); await importKey(spki);
-  if ((await env.STORE.list({ prefix: 'device:' })).keys.length >= 5) throw new Stop(403, 'Automatic import is already on for five devices.');
+  if ((await env.STORE.list({ prefix: 'device:' })).keys.length >= 5) throw new Stop(403, 'Five devices are already allowed in without Face ID.');
   const id = await deviceId(spki); await env.STORE.put('device:' + id, JSON.stringify({ publicKey: spki, seen: Date.now() }), { expirationTtl: DEVICE_DAYS * 86400 }); return id;
 }
 async function deviceLogin(env, body) {
@@ -88,15 +89,49 @@ async function garmin(env, path, accept) {
   }
 }
 
+// Sync. One store with a running number: every change gets the next one, so a device asks for all that is newer than the last it saw.
+// Names and contents arrive encrypted. What can be seen here: how many pieces there are, how big, and when they change.
+const PART = 1500000, PIECE = 12000000, ROOM = 4600000000;
+export class Vault {
+  constructor(ctx) { this.st = ctx.storage; const q = this.q = ctx.storage.sql; q.exec('CREATE TABLE IF NOT EXISTS item(id TEXT PRIMARY KEY, seq INTEGER NOT NULL, size INTEGER NOT NULL, gone INTEGER NOT NULL)'); q.exec('CREATE UNIQUE INDEX IF NOT EXISTS item_seq ON item(seq)'); q.exec('CREATE TABLE IF NOT EXISTS part(id TEXT NOT NULL, n INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(id, n))'); q.exec('CREATE TABLE IF NOT EXISTS info(k TEXT PRIMARY KEY, v TEXT NOT NULL)'); }
+  one(sql, ...a) { return this.q.exec(sql, ...a).toArray()[0]; }
+  info(k, v) { if (v === undefined) return this.one('SELECT v FROM info WHERE k=?', k)?.v; this.q.exec('INSERT INTO info(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v', k, String(v)); return v; }
+  // a new mark after every full deletion, so other devices notice instead of filling the store again
+  mark() { return this.info('mark') || this.info('mark', crypto.randomUUID()); }
+  async fetch(req) {
+    const url = new URL(req.url), id = /^\/item\/([\w-]{4,64})$/.exec(url.pathname)?.[1], post = req.method === 'POST', no = (status, error, more) => Response.json({ error, ...more }, { status });
+    if (url.pathname === '/list') { const since = Math.max(0, parseInt(url.searchParams.get('since')) || 0), items = this.q.exec('SELECT id, seq, size, gone FROM item WHERE seq>? ORDER BY seq LIMIT 2000', since).toArray(); return Response.json({ mark: this.mark(), bytes: +(this.info('bytes') || 0), items, more: items.length === 2000 }); }
+    if (url.pathname === '/wipe' && post) { this.st.transactionSync(() => { for (const t of ['item', 'part', 'info']) this.q.exec('DELETE FROM ' + t); this.mark(); }); return Response.json({ ok: true }); }
+    if (!id) return no(404, 'Not found.');
+    const now = this.one('SELECT seq, size, gone FROM item WHERE id=?', id);
+    if (!post) { if (!now || now.gone) return no(404, 'This piece is not here.'); const L = this.q.exec('SELECT data FROM part WHERE id=? ORDER BY n', id).toArray().map(r => new Uint8Array(r.data)), out = new Uint8Array(now.size); let at = 0; for (const p of L) { out.set(p, at); at += p.length; } return new Response(out, { headers: { 'Content-Type': 'application/octet-stream', 'X-Seq': String(now.seq) } }); }
+    // the writer says which state it knows; somebody else's newer change is never written over unseen
+    const gone = url.searchParams.get('gone') === '1', data = gone ? new Uint8Array(0) : new Uint8Array(await req.arrayBuffer()); if (!gone && !data.length) return no(400, 'Empty piece.'); if (data.length > PIECE) return no(413, 'Too large.');
+    return this.st.transactionSync(() => {
+      const cur = this.one('SELECT seq, size, gone FROM item WHERE id=?', id); if ((cur?.seq || 0) !== (parseInt(url.searchParams.get('if')) || 0)) return no(409, 'Changed on another device.', { seq: cur?.seq || 0 });
+      const bytes = +(this.info('bytes') || 0) - (cur?.size || 0) + data.length; if (data.length && bytes > ROOM) return no(507, 'The relay is full.');
+      const seq = +(this.info('seq') || 0) + 1; this.info('seq', seq); this.info('bytes', bytes); this.q.exec('DELETE FROM part WHERE id=?', id);
+      for (let n = 0; n * PART < data.length; n++) this.q.exec('INSERT INTO part(id, n, data) VALUES(?,?,?)', id, n, data.slice(n * PART, (n + 1) * PART).buffer);
+      this.q.exec('INSERT INTO item(id, seq, size, gone) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET seq=excluded.seq, size=excluded.size, gone=excluded.gone', id, seq, data.length, gone ? 1 : 0); return Response.json({ seq, bytes }); });
+  }
+}
+async function vault(req, env, url, face) {
+  if (!env.VAULT) throw new Stop(501, 'Your relay needs its latest version for sync.');
+  if (url.pathname === '/sync/wipe' && !face) throw new Stop(401, 'Please unlock again.');
+  const r = await env.VAULT.get(env.VAULT.idFromName('me')).fetch('https://vault' + url.pathname.slice(5) + url.search, { method: req.method, ...(req.method === 'POST' ? { body: await req.arrayBuffer() } : {}) });
+  return new Response(r.body, { status: r.status, headers: { 'Content-Type': r.headers.get('content-type') } });
+}
+
 async function route(req, env, url) {
   const post = req.method === 'POST', path = url.pathname;
-  if (post && Number(req.headers.get('content-length') || 0) > 20000) throw new Stop(413, 'Too large.');
+  if (post && Number(req.headers.get('content-length') || 0) > (path.startsWith('/sync/') ? PIECE : 20000)) throw new Stop(413, 'Too large.');
   if (post && path === '/challenge') return { challenge: await issue(env, 'c', 180) };
   if (post && path === '/register') { await register(env, await req.json()); return { ok: true, session: await issue(env, 's', 1200) }; }
   if (post && path === '/login') { await login(env, await req.json()); return { ok: true, session: await issue(env, 's', 1200) }; }
   const token = (req.headers.get('authorization') || '').replace(/^Bearer /, '');
   if (post && path === '/device') { if (!await valid(env, 's', token)) throw new Stop(401, 'Please unlock again.'); return { ok: true, id: await addDevice(env, await req.json()) }; }
   if (post && path === '/device/login') return { ok: true, session: await deviceLogin(env, await req.json()) };
+  if (path.startsWith('/sync/') && (post || req.method === 'GET')) { const face = await valid(env, 's', token); if (!face && !await valid(env, 'd', token)) throw new Stop(401, 'Please unlock again.'); return vault(req, env, url, face); }
   if (req.method !== 'GET') throw new Stop(404, 'Not found.');
   if (!await valid(env, 's', token) && !await valid(env, 'd', token)) throw new Stop(401, 'Please unlock again.');
   if (path === '/activities') {
